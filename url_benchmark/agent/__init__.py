@@ -6,6 +6,7 @@
 from .ddpg import DDPGAgent as DDPGAgent
 from .ddpg import DDPGAgentConfig as DDPGAgentConfig
 from .fb_ddpg import FBDDPGAgent as FBDDPGAgent
+from .context_fb import ContextFBAgent as ContextFBAgent
 from .aps import APSAgent as APSAgent
 from .ddpg import MetaDict as MetaDict
 # register agents for hydra
