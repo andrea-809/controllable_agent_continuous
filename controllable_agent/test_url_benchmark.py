@@ -5,6 +5,7 @@
 
 
 import re
+import typing as tp
 import itertools
 import subprocess
 from pathlib import Path
@@ -63,6 +64,14 @@ def test_grid_anytrain(tmp_path: Path) -> None:
         )
 
 
+
+def _repo_py_files(root: Path) -> tp.Iterator[Path]:
+    """Python files of the repository, skipping hidden folders such as .venv / .git"""
+    for fp in root.rglob("*.py"):
+        if any(part.startswith(".") for part in fp.relative_to(root).parts):
+            continue
+        yield fp
+
 def test_package_init_annotations() -> None:
     # automatically updates the __init__ functions with "-> None:" if missing
     # it fails the first time when adding it, then it should work
@@ -71,7 +80,7 @@ def test_package_init_annotations() -> None:
     pattern = re.compile(r"(def __init__\(self.*\)):")
     root = Path(__file__).parents[1]
     assert (root / "url_benchmark").is_dir()
-    for fp in root.rglob("*.py"):
+    for fp in _repo_py_files(root):
         if "expected" in str(fp) or "test_" in fp.name:
             continue
         text = fp.read_text()
@@ -92,7 +101,7 @@ def test_property_syntax() -> None:
     root = Path(__file__).parents[1]
     assert (root / "url_benchmark").is_dir()
     errors = []
-    for fp in root.rglob("*.py"):
+    for fp in _repo_py_files(root):
         if fp == Path(__file__):
             continue
         if "@ property" in fp.read_text():

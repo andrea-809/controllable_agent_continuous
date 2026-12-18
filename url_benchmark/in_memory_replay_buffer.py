@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import pdb  # pylint: disable=unused-import
+import copy
 import logging
 import typing as tp
 import dataclasses
@@ -19,6 +20,12 @@ from url_benchmark.dmc import ExtendedGoalTimeStep
 
 Specs = tp.Sequence[specs.Array]
 logger = logging.getLogger(__name__)
+
+# name of the (optional) environment context field stored per time step (eg: wind for antwind)
+CONTEXT_KEY = "context"
+# stored fields which must not be provided as "meta" in sampled batches
+# (module level and not pickled so that it also applies to old pickled buffers)
+_NON_META = set(field.name for field in dataclasses.fields(ExtendedGoalTimeStep)) | {CONTEXT_KEY}
 
 EpisodeTuple = tp.Tuple[np.ndarray, ...]
 Episode = tp.Dict[str, np.ndarray]
@@ -159,7 +166,8 @@ class ReplayBuffer:
             future_idx = step_idx + np.random.geometric(p=(1 - self._future), size=batch_size)
             future_idx = np.clip(future_idx, 0, eps_lengths)
             assert (future_idx <= eps_lengths).all()
-        meta = {name: data[ep_idx, step_idx - 1] for name, data in self._storage.items() if name not in self._batch_names}
+        meta = {name: data[ep_idx, step_idx - 1] for name, data in self._storage.items()
+                if name not in self._batch_names and name not in _NON_META}
         obs = self._storage['observation'][ep_idx, step_idx - 1]
         action = self._storage['action'][ep_idx, step_idx]
         next_obs = self._storage['observation'][ep_idx, step_idx]
@@ -181,13 +189,59 @@ class ReplayBuffer:
         # elif self._future:
         if self._future < 1:
             future_obs = self._storage['observation'][ep_idx, future_idx - 1]
-        additional = {}
+        additional: tp.Dict[str, np.ndarray] = {}
+        if CONTEXT_KEY in self._storage:
+            ctx = self._storage[CONTEXT_KEY]
+            # same index as action/reward: context acting during the sampled transition
+            additional["context"] = ctx[ep_idx, step_idx]
+            additional["next_context"] = ctx[ep_idx, np.minimum(step_idx + 1, eps_lengths)]
+            if self._future < 1:
+                additional["future_context"] = ctx[ep_idx, future_idx - 1]
         if with_physics:
             additional["_physics"] = phy
         # TODO remove type ignore when working
         return EpisodeBatch(obs=obs, goal=goal, action=action, reward=reward, discount=discount,
                             next_obs=next_obs, next_goal=next_goal,
                             future_obs=future_obs, future_goal=future_goal, meta=meta, **additional)
+
+    @property
+    def has_context(self) -> bool:
+        return CONTEXT_KEY in self._storage
+
+    def episode_context(self) -> np.ndarray:
+        """Returns the context of each stored episode, shape (len(self), context_dim)
+        (the context of the first actual transition of each episode, which is constant
+        per episode for antwind).
+        """
+        if not self.has_context:
+            raise RuntimeError("This replay buffer does not store any context")
+        return np.array(self._storage[CONTEXT_KEY][:len(self), 1], copy=True)
+
+    def subset(self, episode_mask: np.ndarray) -> "ReplayBuffer":
+        """Returns a new (full) replay buffer containing only the episodes selected
+        by the boolean mask (of length len(self)). Storage is copied.
+        """
+        episode_mask = np.asarray(episode_mask)
+        if episode_mask.dtype != bool or episode_mask.shape != (len(self),):
+            raise ValueError(f"Expected a boolean mask of shape ({len(self)},), got {episode_mask.dtype} {episode_mask.shape}")
+        num = int(episode_mask.sum())
+        if not num:
+            raise ValueError("Cannot create an empty replay buffer subset")
+        indices = np.where(episode_mask)[0]
+        out = copy.copy(self)
+        out._storage = collections.defaultdict()
+        for name, data in self._storage.items():
+            out._storage[name] = np.array(data[indices], copy=True)
+        out._current_episode = collections.defaultdict(list)
+        out._max_episodes = num
+        out._idx = 0
+        out._full = True
+        out._collected_episodes = num
+        out._episodes_length = np.array(self._episodes_length[indices], copy=True)
+        out._episodes_selection_probability = None
+        lengths = out._episodes_length
+        out._is_fixed_episode_length = bool(lengths.min() == lengths.max())
+        return out
 
     def load(self, env: tp.Any, replay_dir: Path, relabel: bool = True, goal_func: tp.Any = None) -> None:
         eps_fns = sorted(replay_dir.glob('*.npz'))
@@ -204,6 +258,10 @@ class ReplayBuffer:
                     # first iteration, the buffer is created with appropriate size
                     self._storage[name] = np.empty((self._max_episodes,) + values.shape, dtype=np.float32)
                 self._storage[name][self._idx] = np.array(values, dtype=np.float32)
+            # keep track of the episode length (otherwise sampling from loaded episodes fails)
+            self._episodes_length[self._idx] = len(episode['discount']) - 1
+            self._collected_episodes += 1
+            self._episodes_selection_probability = None
             self._idx = (self._idx + 1) % self._max_episodes
             self._full = self._full or self._idx == 0
 

@@ -40,6 +40,13 @@ class EpisodeBatch(tp.Generic[T]):
     next_goal: tp.Optional[T] = None
     future_obs: tp.Optional[T] = None
     future_goal: tp.Optional[T] = None
+    # environment context (eg: wind parameters for antwind), None if the env has none
+    # context: context acting during the transition (obs, action) -> next_obs
+    # next_context: context acting during the transition leaving next_obs
+    # future_context: context at the future observation (aligned with future_obs)
+    context: tp.Optional[T] = None
+    next_context: tp.Optional[T] = None
+    future_context: tp.Optional[T] = None
 
     def __post_init__(self) -> None:
         # some security to be removed later

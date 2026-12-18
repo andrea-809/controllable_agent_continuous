@@ -74,6 +74,7 @@ class Workspace(pretrain.BaseWorkspace[AnytrainConfig]):
                     self.replay_loader = self.replay_storage
                 else:
                     self.load_checkpoint(cfg.load_replay_buffer, only=["replay_loader"])
+                    self.filter_replay_buffer()  # context domains: drop held-out winds
 
     def _play_episode(self, log_metrics: bool = True) -> None:
         time_step = self.train_env.reset()
@@ -88,10 +89,7 @@ class Workspace(pretrain.BaseWorkspace[AnytrainConfig]):
         while not time_step.last():
             meta = self.agent.update_meta(meta, self.global_step, time_step, replay_loader=self.replay_loader)
             with torch.no_grad(), utils.eval_mode(self.agent):
-                action = self.agent.act(time_step.observation,
-                                        meta,
-                                        self.global_step,
-                                        eval_mode=False)
+                action = pretrain.agent_act(self.agent, time_step, meta, self.global_step, eval_mode=False)
 
             time_step = self.train_env.step(action)
             if custom_reward is not None:

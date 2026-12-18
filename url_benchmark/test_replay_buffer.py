@@ -30,3 +30,15 @@ def test_batch() -> None:
     assert not no_reward.reward.abs().sum(), "reward should be masked"
     assert batches.reward.abs().sum(), "reward should not be masked"
     assert no_reward.obs is batches.obs, "Observations have been copied, which is time consuming"
+
+
+def test_batch_context() -> None:
+    kwargs = dict(obs=np.random.rand(4), action=np.random.rand(2), next_obs=np.random.rand(4),
+                  reward=np.array([1.0]), discount=np.array([0.5]))
+    batch = rb.EpisodeBatch(context=np.random.rand(3), next_context=np.random.rand(3), **kwargs)  # type: ignore
+    batches = rb.EpisodeBatch.collate_fn([batch, batch])
+    assert batches.context.shape == (2, 3)
+    assert batches.future_context is None
+    no_ctx = rb.EpisodeBatch(**kwargs)  # type: ignore
+    assert no_ctx.context is None
+    assert rb.EpisodeBatch.collate_fn([no_ctx, no_ctx]).context is None

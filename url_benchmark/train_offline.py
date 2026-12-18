@@ -93,6 +93,10 @@ class Workspace(pretrain.BaseWorkspace[OfflineConfig]):
         self.replay_loader._discount = cfg.discount
         # self.replay_loader._full = True
         self.replay_loader._max_episodes = len(self.replay_loader._storage["discount"])
+        # context domains (antwind): train only on the winds of the "train" phase of cfg.wind.split
+        # (eg: wind.split=quadrant_holdout_2 drops all episodes with wind in [180, 270)).
+        # The relabeled cache above is fold-independent on purpose, filtering happens after loading.
+        self.filter_replay_buffer()
 
         if isinstance(self.agent, agents.GoalTD3Agent) and self.agent.cfg.fb_reward:
             self.agent.precompute_cov(self.replay_loader)

@@ -49,6 +49,29 @@ torch.backends.cudnn.benchmark = True
 
 # # # Config # # #
 
+CONTEXT_DOMAINS = ("antwind",)  # domains whose envs expose a (wind) context
+
+
+@dataclasses.dataclass
+class WindSettings:
+    """Wind settings for context domains (antwind), see url_benchmark/custom_dmc_tasks/wind.py
+    Only used when the domain is in CONTEXT_DOMAINS.
+    """
+    split: str = "quadrant_holdout_3"  # key of wind.WIND_SPLITS, training env samples from its train_phase
+    # phase sampled by the training env: "train" (eg: 3 quadrants) or "all" (eg: dataset collection
+    # with an exploration agent over all winds, folds are then filtered at load time)
+    train_phase: str = "train"
+    magnitude_range: tp.Optional[tp.Tuple[float, float]] = None  # None: WindConfig default (calibrated)
+    observe_wind: bool = False
+    # evaluation: one fixed wind per episode, evenly spaced angles within each quadrant
+    eval_angles_per_quadrant: int = 3
+    eval_magnitude: tp.Optional[float] = None  # None: middle of the magnitude range
+    eval_seed_offset: int = 1000  # eval envs must not replay the training wind sequence
+    # when loading a replay buffer (offline / anytrain), keep only the episodes whose wind
+    # belongs to the "train" phase of the split (eg: drops the held-out quadrant)
+    filter_replay_buffer: bool = True
+
+
 @dataclasses.dataclass
 class Config:
     agent: tp.Any
@@ -70,6 +93,7 @@ class Config:
     future: float = 0.99  # discount of future sampling, future=1 means no future sampling
     goal_space: tp.Optional[str] = None
     append_goal_to_observation: bool = False
+    wind: WindSettings = dataclasses.field(default_factory=WindSettings)  # only used for antwind
     # eval
     num_eval_episodes: int = 10
     custom_reward: tp.Optional[str] = None  # activates custom eval if not None
@@ -145,6 +169,69 @@ def _update_legacy_class(obj: tp.Any, classes: tp.Sequence[tp.Type[tp.Any]]) -> 
             obj.__class__ = cls
 
 
+def uses_context(agent: tp.Any) -> bool:
+    """Whether the agent consumes the environment context (eg: wind) as input"""
+    return bool(getattr(agent, "uses_context", False))
+
+
+def agent_act(agent: tp.Any, time_step: tp.Any, meta: agents.MetaDict, step: int, eval_mode: bool) -> np.ndarray:
+    """Calls agent.act, providing the time step context only to agents which use it
+    (keeps the exact legacy call for all other agents)
+    """
+    if uses_context(agent):
+        return agent.act(time_step.observation, meta, step, eval_mode=eval_mode,
+                         context=getattr(time_step, "context", None))
+    return agent.act(time_step.observation, meta, step, eval_mode=eval_mode)
+
+
+def make_wind_config(settings: tp.Any, phase: str, **kwargs: tp.Any) -> tp.Any:
+    """Creates a wind.WindConfig from the workspace WindSettings"""
+    from url_benchmark.custom_dmc_tasks import wind as _wind  # lazy: only needed for antwind
+    params: tp.Dict[str, tp.Any] = dict(split=settings.split, phase=phase, observe_wind=bool(settings.observe_wind))
+    if settings.magnitude_range is not None:
+        params["magnitude_range"] = tuple(float(x) for x in settings.magnitude_range)
+    params.update(kwargs)
+    return _wind.WindConfig(**params)
+
+
+def wind_contexts_from_array(contexts: np.ndarray) -> tp.List[tp.Any]:
+    """Converts context arrays [w cos(theta), w sin(theta), w] into wind.WindContext instances"""
+    from url_benchmark.custom_dmc_tasks import wind as _wind
+    contexts = np.asarray(contexts, dtype=np.float64).reshape(-1, contexts.shape[-1])
+    angles = np.degrees(np.arctan2(contexts[:, 1], contexts[:, 0])) % 360.0
+    return [_wind.WindContext(angle_deg=float(a), magnitude=float(m)) for a, m in zip(angles, contexts[:, 2])]
+
+
+def filter_buffer_to_split(buffer: ReplayBuffer, settings: tp.Any, phase: str = "train") -> ReplayBuffer:
+    """Returns a replay buffer with only the episodes whose wind context belongs to the
+    given phase of settings.split (eg: the 3 training quadrants for quadrant_holdout_k)
+    """
+    from url_benchmark.custom_dmc_tasks import wind as _wind
+    sampler = _wind.ContextSampler(make_wind_config(settings, phase), seed=0)
+    winds = wind_contexts_from_array(buffer.episode_context())
+    mask = np.array([sampler.contains(w, phase) for w in winds], dtype=bool)
+    quadrants = np.array([_wind.quadrant_of(w.angle_deg) for w in winds])
+    logger.warning(f"Filtering replay buffer to phase {phase!r} of split {settings.split!r}: keeping "
+                   f"{mask.sum()}/{mask.size} episodes (episodes per quadrant before: "
+                   f"{np.bincount(quadrants, minlength=4).tolist()}, after: "
+                   f"{np.bincount(quadrants[mask], minlength=4).tolist()})")
+    return buffer.subset(mask)
+
+
+def quadrant_eval_contexts(settings: tp.Any) -> tp.Dict[str, tp.List[tp.Any]]:
+    """Fixed evaluation contexts: evenly spaced angles within each quadrant q0..q3
+    at a fixed magnitude (middle of the training magnitude range by default)
+    """
+    from url_benchmark.custom_dmc_tasks import wind as _wind
+    magnitude = settings.eval_magnitude
+    if magnitude is None:
+        lo, hi = make_wind_config(settings, "train").magnitude_range
+        magnitude = 0.5 * (lo + hi)
+    num = max(1, int(settings.eval_angles_per_quadrant))
+    return {f"q{q}": [_wind.WindContext(angle_deg=90.0 * q + 90.0 * (k + 0.5) / num, magnitude=float(magnitude))
+                      for k in range(num)] for q in range(4)}
+
+
 def _init_eval_meta(workspace: "BaseWorkspace", custom_reward: tp.Optional[_goals.BaseReward] = None) -> agents.MetaDict:
     if workspace.domain == "grid":
         assert isinstance(workspace.agent, agents.DiscreteFBAgent)
@@ -164,16 +251,24 @@ def _init_eval_meta(workspace: "BaseWorkspace", custom_reward: tp.Optional[_goal
         if not isinstance(workspace.agent, agents.SFSVDAgent):
             # we cannot fully type because of the FBBDPG string check :s
             num_steps = workspace.agent.cfg.num_inference_steps  # type: ignore
-            obs_list, reward_list = [], []
+            obs_list, reward_list, context_list = [], [], []
             batch_size = 0
+            with_context = uses_context(workspace.agent)
             while batch_size < num_steps:
                 batch = workspace.replay_loader.sample(workspace.cfg.batch_size, custom_reward=custom_reward)
                 batch = batch.to(workspace.cfg.device)
                 obs_list.append(batch.next_goal if workspace.cfg.goal_space is not None else batch.next_obs)
                 reward_list.append(batch.reward)
+                if with_context:
+                    if batch.context is None:
+                        raise RuntimeError("Agent uses context but the replay buffer has none")
+                    context_list.append(batch.context)
                 batch_size += batch.next_obs.size(0)
             obs, reward = torch.cat(obs_list, 0), torch.cat(reward_list, 0)  # type: ignore
             obs_t, reward_t = obs[:num_steps], reward[:num_steps]
+            if with_context:
+                context_t = torch.cat(context_list, 0)[:num_steps]  # type: ignore
+                return workspace.agent.infer_meta_from_obs_and_rewards(obs_t, reward_t, context=context_t)  # type: ignore
             # phy = workspace.replay_loader._storage["physics"]
             # phy = phy.reshape(-1, phy.shape[-1])
             # back_input = "observation" if workspace.cfg.goal_space is None else "goal"
@@ -207,6 +302,10 @@ def _init_eval_meta(workspace: "BaseWorkspace", custom_reward: tp.Optional[_goal
     return workspace.agent.infer_meta(workspace.replay_loader)
 
 
+# zero-shot tasks evaluated at the end of training for antwind (custom rewards "antwind_<name>")
+ANTWIND_FINAL_TASKS = ("stand", "stay", "run0", "run90", "run180", "run270")
+
+
 class BaseWorkspace(tp.Generic[C]):
     def __init__(self, cfg: C) -> None:
         self.work_dir = Path.cwd()
@@ -237,7 +336,12 @@ class BaseWorkspace(tp.Generic[C]):
             self.domain = task.split('_', maxsplit=1)[0]
 
         self.train_env = self._make_env()
-        self.eval_env = self._make_env()
+        # for context domains (antwind), eval_envs holds one entry per evaluation split
+        # ("train_mix": winds sampled from the train phase, "q0".."q3": fixed winds in each quadrant)
+        self.eval_envs: tp.Dict[str, dmc.EnvWrapper] = {}
+        self.eval_contexts: tp.Dict[str, tp.List[tp.Any]] = {}
+        self.heldout_quadrants: tp.List[int] = []
+        self._make_eval_envs()
         # create agent
         self.agent = make_agent(cfg.obs_type,
                                 self.train_env.observation_spec(),
@@ -314,8 +418,55 @@ class BaseWorkspace(tp.Generic[C]):
         if self.cfg.custom_reward == "maze_multi_goal":
             self.reward_cls = self._make_custom_reward(seed=self.cfg.seed)
 
-    def _make_env(self) -> dmc.EnvWrapper:
+    @property
+    def is_context_domain(self) -> bool:
+        return self.domain in CONTEXT_DOMAINS
+
+    def _make_eval_envs(self) -> None:
+        """Creates self.eval_env (and self.eval_envs/eval_contexts for context domains)"""
+        if not self.is_context_domain:
+            self.eval_env = self._make_env()
+            return
+        from url_benchmark.custom_dmc_tasks import wind as _wind
+        settings = self.cfg.wind
+        offset = int(settings.eval_seed_offset)
+        train_mix = self._make_env(wind_cfg=make_wind_config(settings, "train", seed_offset=offset))
+        # one env shared by all quadrants, the wind is forced through set_context
+        fixed = self._make_env(wind_cfg=make_wind_config(settings, "all", seed_offset=offset + 1))
+        self.eval_env = train_mix  # backward compatibility: in-distribution winds
+        self.eval_envs = {"train_mix": train_mix}
+        self.eval_contexts = {"train_mix": []}
+        sampler = _wind.ContextSampler(make_wind_config(settings, "train"), seed=0)
+        self.heldout_quadrants = []
+        for key, contexts in quadrant_eval_contexts(settings).items():
+            self.eval_envs[key] = fixed
+            self.eval_contexts[key] = contexts
+            if not any(sampler.contains(c, "train") for c in contexts):
+                self.heldout_quadrants.append(int(key[1:]))
+        logger.info(f"Wind split {settings.split}: held-out quadrant(s) {self.heldout_quadrants}")
+
+    def filter_replay_buffer(self) -> None:
+        """For context domains: restricts the replay buffer to the training winds of the split
+        (to be called after loading a dataset, not on checkpoint resume)
+        """
+        if not self.is_context_domain or not self.cfg.wind.filter_replay_buffer:
+            return
+        if not len(self.replay_loader) or not self.replay_loader.has_context:
+            logger.warning("Cannot filter the replay buffer: it is empty or has no context")
+            return
+        self.replay_loader = filter_buffer_to_split(self.replay_loader, self.cfg.wind, "train")
+
+    def _make_env(self, wind_cfg: tp.Any = None) -> dmc.EnvWrapper:
+        """Creates an environment. For context domains (antwind), wind_cfg is the wind.WindConfig
+        to use (defaults to sampling from the train phase of cfg.wind.split)
+        """
         cfg = self.cfg
+        if self.is_context_domain:
+            if wind_cfg is None:
+                wind_cfg = make_wind_config(cfg.wind, cfg.wind.train_phase)
+            return dmc.make(cfg.task, cfg.obs_type, cfg.frame_stack, cfg.action_repeat, cfg.seed,
+                            goal_space=cfg.goal_space, append_goal_to_observation=cfg.append_goal_to_observation,
+                            wind=wind_cfg)
         if self.domain == "grid":
             return dmc.EnvWrapper(build_gridworld_task(self.cfg.task.split('_')[1]))
         if self.domain == "d4rl":
@@ -352,10 +503,7 @@ class BaseWorkspace(tp.Generic[C]):
                 episode_reward = 0.0
                 while not time_step.last():
                     with torch.no_grad(), utils.eval_mode(self.agent):
-                        action = self.agent.act(time_step.observation,
-                                                meta,
-                                                0,
-                                                eval_mode=True)
+                        action = agent_act(self.agent, time_step, meta, 0, eval_mode=True)
                     time_step = self.eval_env.step(action)
                     self.video_recorder.record(self.eval_env)
                     assert isinstance(time_step, dmc.ExtendedGoalTimeStep)
@@ -373,6 +521,9 @@ class BaseWorkspace(tp.Generic[C]):
             log('episode', self.global_episode)
 
     def eval(self) -> None:
+        if self.is_context_domain:
+            self.eval_contexts_splits()
+            return
         step, episode = 0, 0
         eval_until_episode = utils.Until(self.cfg.num_eval_episodes)
         physics_agg = dmc.PhysicsAggregator()
@@ -395,10 +546,7 @@ class BaseWorkspace(tp.Generic[C]):
             self.video_recorder.init(self.eval_env, enabled=(episode == 0))
             while not time_step.last():
                 with torch.no_grad(), utils.eval_mode(self.agent):
-                    action = self.agent.act(time_step.observation,
-                                            meta,
-                                            self.global_step,
-                                            eval_mode=True)
+                    action = agent_act(self.agent, time_step, meta, self.global_step, eval_mode=True)
                 time_step = self.eval_env.step(action)
                 physics_agg.add(self.eval_env)
                 self.video_recorder.record(self.eval_env)
@@ -435,6 +583,76 @@ class BaseWorkspace(tp.Generic[C]):
             for key, val in physics_agg.dump():
                 log(key, val)
 
+    def _run_context_episode(self, env: tp.Any, meta: agents.MetaDict, context: tp.Any,
+                             custom_reward: tp.Optional[_goals.BaseReward],
+                             physics_agg: dmc.PhysicsAggregator, record: bool) -> tp.Tuple[float, int]:
+        env.set_context(context)  # None means sampling from the env WindConfig
+        time_step = env.reset()
+        total_reward, steps = 0.0, 0
+        self.video_recorder.init(env, enabled=record)
+        while not time_step.last():
+            with torch.no_grad(), utils.eval_mode(self.agent):
+                action = agent_act(self.agent, time_step, meta, self.global_step, eval_mode=True)
+            time_step = env.step(action)
+            physics_agg.add(env)
+            self.video_recorder.record(env)
+            if custom_reward is not None:
+                time_step.reward = custom_reward.from_env(env)
+            total_reward += time_step.reward
+            steps += 1
+        if record:
+            self.video_recorder.save(f'{self.global_frame}.mp4')
+        return float(total_reward), steps
+
+    def eval_contexts_splits(self) -> tp.Dict[str, float]:
+        """Evaluation for context domains (antwind): evaluates the same task (same z) on every
+        wind split, num_eval_episodes per split, and logs everything in ONE eval row
+        (the CSV header is fixed by the first dumped row).
+        Returns the mean reward per split.
+        """
+        physics_agg = dmc.PhysicsAggregator()
+        custom_reward = self._make_custom_reward(seed=12 * self.cfg.num_eval_episodes)
+        # rewards are deterministic functions of the physics for antwind tasks,
+        # so z is inferred once per evaluation (and not once per episode)
+        meta = _init_eval_meta(self, custom_reward)
+        split_rewards: tp.Dict[str, tp.List[float]] = {}
+        total_steps, total_episodes = 0, 0
+        for key, env in self.eval_envs.items():
+            contexts = self.eval_contexts.get(key, [])
+            rewards = []
+            for episode in range(self.cfg.num_eval_episodes):
+                context = contexts[episode % len(contexts)] if contexts else None
+                reward, steps = self._run_context_episode(env, meta, context, custom_reward, physics_agg,
+                                                          record=(key == "train_mix" and not episode))
+                rewards.append(reward)
+                total_steps += steps
+                total_episodes += 1
+            split_rewards[key] = rewards
+        quadrant_keys = [k for k in split_rewards if k.startswith("q")]
+        heldout = [r for k in quadrant_keys if int(k[1:]) in self.heldout_quadrants for r in split_rewards[k]]
+        train_q = [r for k in quadrant_keys if int(k[1:]) not in self.heldout_quadrants for r in split_rewards[k]]
+        means = {k: float(np.mean(v)) for k, v in split_rewards.items()}
+        means["heldout"] = float(np.mean(heldout)) if heldout else float("nan")
+        means["train_quadrants"] = float(np.mean(train_q)) if train_q else float("nan")
+        self.eval_rewards_history.append(means["train_mix"])
+        with self.logger.log_and_dump_ctx(self.global_frame, ty='eval') as log:
+            log('episode_reward', means["train_mix"])
+            log('episode_reward#std', float(np.std(split_rewards["train_mix"])))
+            for key, val in means.items():
+                log(f'{key}/episode_reward', val)
+            for key, vals in split_rewards.items():
+                log(f'{key}/episode_reward#std', float(np.std(vals)))
+            log('generalization_gap', means["train_quadrants"] - means["heldout"])
+            log('heldout_quadrant', float(self.heldout_quadrants[0]) if self.heldout_quadrants else -1.0)
+            log('episode_length', total_steps * self.cfg.action_repeat / max(1, total_episodes))
+            log('episode', self.global_episode)
+            log('step', self.global_step)
+            if isinstance(self.agent, agents.FBDDPGAgent):
+                log('z_norm', np.linalg.norm(meta['z']).item())
+            for key, val in physics_agg.dump():
+                log(key, val)
+        return means
+
     _CHECKPOINTED_KEYS = ('agent', 'global_step', 'global_episode', "replay_loader")
 
     def save_checkpoint(self, fp: tp.Union[Path, str], exclude: tp.Sequence[str] = ()) -> None:
@@ -462,7 +680,7 @@ class BaseWorkspace(tp.Generic[C]):
         print(f"loading checkpoint from {fp}")
         fp = Path(fp)
         with fp.open('rb') as f:
-            payload = torch.load(f)
+            payload = torch.load(f, weights_only=False)  # full pickles (agent + replay buffer), torch>=2.6 defaults to weights_only=True
         _update_legacy_class(payload, (ReplayBuffer,))
         if isinstance(payload, ReplayBuffer):  # compatibility with pure buffers pickles
             payload = {"replay_loader": payload}
@@ -500,7 +718,19 @@ class BaseWorkspace(tp.Generic[C]):
         if not repeat:
             return
 
-        if self.cfg.custom_reward == "maze_multi_goal":
+        if self.is_context_domain:
+            eval_hist = self.eval_rewards_history
+            rewards = {}
+            self.cfg.num_eval_episodes = repeat
+            for name in ANTWIND_FINAL_TASKS:
+                task = "_".join([self.domain, name])
+                self.cfg.custom_reward = task
+                self.eval_rewards_history = []
+                means = self.eval_contexts_splits()
+                for split, val in means.items():
+                    rewards[f"{task}/{split}"] = [val]
+            rewards["heldout_quadrants"] = list(self.heldout_quadrants)  # type: ignore
+        elif self.cfg.custom_reward == "maze_multi_goal":
             eval_hist = self.eval_rewards_history
             rewards = {}
             self.eval_rewards_history = []
@@ -547,6 +777,7 @@ class Workspace(BaseWorkspace[PretrainConfig]):
                     self.replay_loader = self.replay_storage
                 else:
                     self.load_checkpoint(cfg.load_replay_buffer, only=["replay_loader"])
+                    self.filter_replay_buffer()
 
     def _init_meta(self):
         if isinstance(self.agent, agents.GoalTD3Agent) and isinstance(self.reward_cls, _goals.MazeMultiGoal):
@@ -627,10 +858,7 @@ class Workspace(BaseWorkspace[PretrainConfig]):
             meta = self.agent.update_meta(meta, self.global_step, time_step, finetune=False, replay_loader=self.replay_loader)
             # sample action
             with torch.no_grad(), utils.eval_mode(self.agent):
-                action = self.agent.act(time_step.observation,
-                                        meta,
-                                        self.global_step,
-                                        eval_mode=False)
+                action = agent_act(self.agent, time_step, meta, self.global_step, eval_mode=False)
 
             # try to update the agent
             if not seed_until_step(self.global_step):

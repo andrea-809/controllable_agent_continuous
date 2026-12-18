@@ -20,3 +20,5 @@ imageio
 moviepy==1.0.3
 gitpython
 pytest
+submitit<1.5.4         # 1.5.4 plugin discovery breaks on python 3.9
+nevergrad
