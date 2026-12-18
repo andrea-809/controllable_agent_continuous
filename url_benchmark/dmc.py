@@ -24,6 +24,7 @@ try:
     from dm_control import suite  # , manipulation
     from dm_control.suite.wrappers import action_scale, pixels
     from url_benchmark import custom_dmc_tasks as cdmc
+    from url_benchmark.custom_dmc_tasks.wind import CONTEXT_DIM, WindConfig, WindContext
 except ImportError as e:
     raise UnsupportedPlatform(f"Import error (Note: DMC does not run on Mac):\n{e}") from e
 
@@ -73,6 +74,18 @@ class ExtendedTimeStep(TimeStep):
     action: tp.Any
 
 
+@dataclasses.dataclass
+class ExtendedContextTimeStep(ExtendedTimeStep):
+    """Extended time step carrying the environment context (eg: wind parameters).
+    context is the context acting during the transition that leaves this observation."""
+    context: np.ndarray
+
+
+@dataclasses.dataclass
+class ExtendedGoalContextTimeStep(ExtendedGoalTimeStep):
+    context: np.ndarray
+
+
 class EnvWrapper:
     def __init__(self, env: Env) -> None:
         self._env = env
@@ -108,7 +121,7 @@ class EnvWrapper:
     def base_env(self) -> tp.Any:
         env = self._env
         if isinstance(env, EnvWrapper):
-            return self.base_env
+            return env.base_env
         return env
 
     @property
@@ -332,6 +345,37 @@ class ExtendedTimeStepWrapper(EnvWrapper):
         return super()._augment_time_step(time_step=ts, action=action)
 
 
+class ContextWrapper(EnvWrapper):
+    """Outermost wrapper for contextual domains (antwind): adds the task context (wind) to every
+    time step and allows forcing the context for evaluation.
+    Must be the outermost wrapper since the Extended*TimeStepWrapper rebuild the time steps.
+    """
+    context_dim = CONTEXT_DIM
+
+    @property
+    def _task(self) -> tp.Any:
+        return self.base_env.task
+
+    def _augment_time_step(self, time_step: TimeStep, action: tp.Optional[np.ndarray] = None) -> TimeStep:
+        cls: tp.Type[TimeStep] = ExtendedContextTimeStep
+        if isinstance(time_step, ExtendedGoalTimeStep):
+            cls = ExtendedGoalContextTimeStep
+        elif not isinstance(time_step, ExtendedTimeStep):
+            raise TypeError(f"ContextWrapper expects extended time steps, got {type(time_step)}")
+        kwargs = {f.name: getattr(time_step, f.name) for f in dataclasses.fields(time_step) if f.init}
+        out = cls(**kwargs, context=np.array(self._task.context, dtype=np.float32))  # type: ignore
+        out.physics = time_step.physics
+        return out
+
+    def set_context(self, ctx: tp.Optional[WindContext]) -> None:
+        """Force the context from the next reset onward (None resumes sampling)"""
+        self._task.set_context(ctx)
+
+    @property
+    def current_context(self) -> WindContext:
+        return self._task.current_context
+
+
 def _make_jaco(obs_type, domain, task, frame_stack, action_repeat, seed,
                goal_space: tp.Optional[str] = None, append_goal_to_observation: bool = False
                ) -> FlattenJacoObservationWrapper:
@@ -351,8 +395,14 @@ def _make_jaco(obs_type, domain, task, frame_stack, action_repeat, seed,
 
 
 def _make_dmc(obs_type, domain, task, frame_stack, action_repeat, seed,
-              goal_space: tp.Optional[str] = None, append_goal_to_observation: bool = False):
+              goal_space: tp.Optional[str] = None, append_goal_to_observation: bool = False,
+              wind: tp.Optional[WindConfig] = None):
     visualize_reward = False
+    task_kwargs: tp.Dict[str, tp.Any] = dict(random=seed)
+    if domain == "antwind":
+        task_kwargs["wind"] = WindConfig() if wind is None else wind
+    elif wind is not None:
+        raise ValueError(f"Wind is only available for the antwind domain, not {domain}")
     if (domain, task) in suite.ALL_TASKS:
         env = suite.load(domain,
                          task,
@@ -362,7 +412,7 @@ def _make_dmc(obs_type, domain, task, frame_stack, action_repeat, seed,
     else:
         env = cdmc.make(domain,
                         task,
-                        task_kwargs=dict(random=seed),
+                        task_kwargs=task_kwargs,
                         environment_kwargs=dict(flat_observation=True),
                         visualize_reward=visualize_reward)
     if goal_space is not None:
@@ -387,7 +437,8 @@ def _make_dmc(obs_type, domain, task, frame_stack, action_repeat, seed,
 
 def make(
     name: str, obs_type='states', frame_stack=1, action_repeat=1,
-    seed=1, goal_space: tp.Optional[str] = None, append_goal_to_observation: bool = False
+    seed=1, goal_space: tp.Optional[str] = None, append_goal_to_observation: bool = False,
+    wind: tp.Optional[WindConfig] = None,
 ) -> EnvWrapper:
     if append_goal_to_observation and goal_space is None:
         raise ValueError("Cannot append goal space since none is defined")
@@ -402,10 +453,15 @@ def make(
         # state-based envs run fine on macOS (mujoco wheels), pixel rendering is untested there
         raise UnsupportedPlatform("Pixel observations are not supported on Mac")
 
-    make_fn = _make_jaco if domain == 'jaco' else _make_dmc
-    # TODO fix this when it fails (signatures differ)
-    env = make_fn(obs_type, domain, task, frame_stack, action_repeat, seed,
-                  goal_space=goal_space, append_goal_to_observation=append_goal_to_observation)  # type: ignore
+    if domain == 'jaco':
+        if wind is not None:
+            raise ValueError("Wind is only available for the antwind domain")
+        env = _make_jaco(obs_type, domain, task, frame_stack, action_repeat, seed,
+                         goal_space=goal_space, append_goal_to_observation=append_goal_to_observation)
+    else:
+        env = _make_dmc(obs_type, domain, task, frame_stack, action_repeat, seed,
+                        goal_space=goal_space, append_goal_to_observation=append_goal_to_observation,
+                        wind=wind)
 
     if obs_type == 'pixels':
         env = FrameStackWrapper(env, frame_stack)
@@ -417,6 +473,8 @@ def make(
         env = ExtendedGoalTimeStepWrapper(env)
     else:
         env = ExtendedTimeStepWrapper(env)
+    if domain == "antwind":
+        env = ContextWrapper(env)
     return env
 
 

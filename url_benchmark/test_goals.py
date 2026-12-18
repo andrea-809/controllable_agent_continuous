@@ -109,3 +109,13 @@ def test_uniquely_named_goal_space() -> None:
 def test_extract_variables(string: str, expected: tp.Set[str]) -> None:
     out = goals.extract_names(string)
     assert out == expected
+
+
+def test_antwind_goals_match_tasks() -> None:
+    names = set(goals.goals.funcs["ant_pos_vel"])
+    assert {"antwind_stay", "antwind_goto5_0", "antwind_goto-5_0", "antwind_goto0_5", "antwind_goto0_-5"} <= names
+    for name in names:
+        # every goal name must be a valid antwind task (goals are looked up by task name)
+        reward = goals.get_reward_function(name)
+        out = reward.from_physics(reward._env.physics.get_state())
+        assert 0 <= out <= 1

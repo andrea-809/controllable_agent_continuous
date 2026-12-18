@@ -55,3 +55,25 @@ def test_float_stats() -> None:
     assert stats._count == 2
     stats.add(24)
     assert stats.mean == 20
+
+
+def test_base_env_unwraps_nested_wrappers() -> None:
+    env = dmc.make("walker_walk", obs_type="states", frame_stack=1, action_repeat=1, seed=12)
+    base = env.base_env
+    assert not isinstance(base, dmc.EnvWrapper)
+    assert hasattr(base, "task")
+
+
+def test_wind_only_for_antwind() -> None:
+    from url_benchmark.custom_dmc_tasks.wind import WindConfig
+    with pytest.raises(ValueError):
+        dmc.make("walker_walk", seed=12, wind=WindConfig())
+
+
+def test_antwind_context_wrapper() -> None:
+    env = dmc.make("antwind_run90", obs_type="states", frame_stack=1, action_repeat=1, seed=12)
+    assert isinstance(env, dmc.ContextWrapper)
+    time_step = env.reset()
+    assert isinstance(time_step, dmc.ExtendedContextTimeStep)
+    assert time_step.context.shape == (env.context_dim,)
+    assert time_step.physics.size > 0

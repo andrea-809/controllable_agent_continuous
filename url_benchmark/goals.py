@@ -112,6 +112,15 @@ def quad_pos_speed(env: dmc.EnvWrapper) -> np.ndarray:
     return np.concatenate(states, dtype=np.float32)
 
 
+@goal_spaces("antwind")
+def ant_pos_vel(env: dmc.EnvWrapper) -> np.ndarray:
+    """[x, y, z, vx_world, vy_world, upright] of the Ant torso"""
+    physics = env.physics
+    xyz = np.array(physics.named.data.xpos['torso'])
+    vel = physics.torso_velocity()[:2]
+    return np.concatenate([xyz, vel, [physics.torso_upright()]]).astype(np.float32)
+
+
 # @goal_spaces("quadruped")  # this one needs a specific task for the ball to be present
 # def quadruped_positions(env: dmc.EnvWrapper) -> np.ndarray:
 #     data = env.physics.named.data
@@ -207,11 +216,32 @@ def jaco_reach_bottom_right() -> np.ndarray:
 def walker_dummy() -> np.ndarray:
     return np.zeros((6,), dtype=np.float32)
 
+
+_ANT_STAND_HEIGHT = 0.55
+
+
+@goals("ant_pos_vel")
+def antwind_stay() -> np.ndarray:
+    return np.array([0, 0, _ANT_STAND_HEIGHT, 0, 0, 1], dtype=np.float32)
+
+
+def _make_ant_goto_goal(x: float, y: float) -> tp.Callable[[], np.ndarray]:
+    def goal() -> np.ndarray:
+        return np.array([x, y, _ANT_STAND_HEIGHT, 0, 0, 1], dtype=np.float32)
+    # names must match the task names (eg: antwind_goto5_0) since goals are looked up by task
+    goal.__name__ = f"antwind_goto{x:g}_{y:g}"
+    return goal
+
+
+for _x, _y in [(5, 0), (0, 5), (-5, 0), (0, -5)]:
+    goals("ant_pos_vel")(_make_ant_goto_goal(_x, _y))
+
 # # # Custom Reward # # #
 
 
 def _make_env(domain: str) -> dmc.EnvWrapper:
-    task = {"quadruped": "stand", "walker": "walk", "jaco": "reach_top_left", "point_mass_maze": "reach_bottom_right"}[domain]
+    task = {"quadruped": "stand", "walker": "walk", "jaco": "reach_top_left",
+            "point_mass_maze": "reach_bottom_right", "antwind": "stand"}[domain]
     return dmc.make(f"{domain}_{task}", obs_type="states", frame_stack=1, action_repeat=1, seed=12)
 
 
