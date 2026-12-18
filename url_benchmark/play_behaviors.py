@@ -9,9 +9,10 @@ import warnings
 warnings.filterwarnings('ignore', category=DeprecationWarning)
 
 import os
+import sys
 
 os.environ['MKL_SERVICE_FORCE_INTEL'] = '1'
-os.environ['MUJOCO_GL'] = 'egl'
+os.environ['MUJOCO_GL'] = os.environ.get('MUJOCO_GL', 'glfw' if sys.platform == 'darwin' else 'egl')
 
 from pathlib import Path
 import dataclasses

@@ -1,0 +1,22 @@
+# Minimal, tested setup for macOS (Apple Silicon, Python 3.9, states-only, no mujoco_py/d4rl).
+# python3 -m venv .venv && .venv/bin/pip install -r requirements-mac.txt
+# Run with MUJOCO_GL=glfw (set automatically on darwin by pretrain.py).
+mujoco==2.3.0          # pinned by dm-control 1.0.8; newer mujoco has no py3.9 wheel here
+dm-control==1.0.8
+numpy<2                # dm-control 1.0.8 uses np.array(copy=False), broken on numpy 2
+torch
+hydra-core==1.2.0      # pretrain.py uses hydra.main(version_base=...)
+hydra-submitit-launcher
+omegaconf
+pandas
+matplotlib
+termcolor
+tensorboard
+hiplot
+scikit-learn
+wandb
+opencv-python-headless
+imageio
+moviepy==1.0.3
+gitpython
+pytest

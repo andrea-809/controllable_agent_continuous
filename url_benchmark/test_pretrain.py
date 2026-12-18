@@ -13,11 +13,9 @@ import pytest
 def _run(tmp_path: Path, **params: tp.Any) -> None:
     folder = Path(__file__).parents[1] / "url_benchmark"
     assert folder.exists()
-    if sys.platform == "darwin":
-        pytest.skip(reason="Does not run on Mac")
     string = " ".join(f"{x}={y}" for (x, y) in params.items())
     command = (
-        f"python -m url_benchmark.pretrain device=cpu hydra.run.dir={tmp_path} final_tests=0 "
+        f"{sys.executable} -m url_benchmark.pretrain device=cpu hydra.run.dir={tmp_path} final_tests=0 "
         + string
     )
     print(f"Running: {command}")

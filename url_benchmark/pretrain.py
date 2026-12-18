@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import os
+import sys
 import json
 import pdb  # pylint: disable=unused-import
 import logging
@@ -18,7 +19,7 @@ warnings.filterwarnings('ignore', category=DeprecationWarning)
 os.environ['MKL_SERVICE_FORCE_INTEL'] = '1'
 # if the default egl does not work, you may want to try:
 # export MUJOCO_GL=glfw
-os.environ['MUJOCO_GL'] = os.environ.get('MUJOCO_GL', 'egl')
+os.environ['MUJOCO_GL'] = os.environ.get('MUJOCO_GL', 'glfw' if sys.platform == 'darwin' else 'egl')
 
 import hydra
 from hydra.core.config_store import ConfigStore

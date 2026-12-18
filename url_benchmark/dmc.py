@@ -398,8 +398,9 @@ def make(
     else:
         domain, task = name.split('_', 1)
     domain = dict(cup='ball_in_cup').get(domain, domain)
-    if sys.platform == "darwin":
-        raise UnsupportedPlatform("Mac platform is not supported")
+    if sys.platform == "darwin" and obs_type == "pixels":
+        # state-based envs run fine on macOS (mujoco wheels), pixel rendering is untested there
+        raise UnsupportedPlatform("Pixel observations are not supported on Mac")
 
     make_fn = _make_jaco if domain == 'jaco' else _make_dmc
     # TODO fix this when it fails (signatures differ)
