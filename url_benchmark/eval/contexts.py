@@ -68,7 +68,7 @@ def split_of(angle_deg: float, heldout_quadrant: int, boundary_tol: float = 1e-6
 def make_quadrant_split(
     heldout_quadrant: int = 3,
     step_deg: float = 15.0,
-    magnitudes: tp.Sequence[float] = (0.5, 1.0),
+    magnitudes: tp.Sequence[float] = (0.1, 0.25, 0.4),  # calibrated train range
     offset_deg: float = 0.0,
 ) -> tp.List[EvalContext]:
     """Angle sweep over the full circle crossed with magnitudes, labelled id / ood / boundary.

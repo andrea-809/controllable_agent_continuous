@@ -9,7 +9,7 @@ Library:
 
 CLI (key=value arguments, no hydra):
     python -m url_benchmark.eval.runner snapshot=<path/to/snapshot.pt> heldout_quadrant=3 \
-        tasks=antwind_stand,antwind_run0 z_sources=train_mix,test_wind step_deg=45 magnitudes=0.5,1.0 \
+        tasks=antwind_stand,antwind_run0 z_sources=train_mix,test_wind step_deg=45 magnitudes=0.1,0.25,0.4 \
         n_episodes=1 max_steps=1000 out_dir=eval_out
 """
 import math
@@ -260,9 +260,11 @@ def main(argv: tp.Optional[tp.Sequence[str]] = None) -> pd.DataFrame:
     observe_wind = _bool(args.get("observe_wind", "0"))
     tasks = args.get("tasks", "antwind_stand,antwind_stay,antwind_run0,antwind_run90,antwind_run180,antwind_run270").split(",")
     z_sources = args.get("z_sources", "train_mix,test_wind").split(",")
-    contexts = make_quadrant_split(hq, step_deg=float(args.get("step_deg", 45)),
-                                   magnitudes=_floats(args.get("magnitudes", "0.5,1.0")),
-                                   offset_deg=float(args.get("offset_deg", 0)))
+    step_deg = float(args.get("step_deg", 45))
+    # default offset = half a step, so no eval angle sits exactly on a quadrant edge
+    contexts = make_quadrant_split(hq, step_deg=step_deg,
+                                   magnitudes=_floats(args.get("magnitudes", "0.1,0.25,0.4")),
+                                   offset_deg=float(args.get("offset_deg", step_deg / 2)))
 
     def env_factory() -> tp.Any:
         from url_benchmark import dmc  # pylint: disable=import-outside-toplevel
