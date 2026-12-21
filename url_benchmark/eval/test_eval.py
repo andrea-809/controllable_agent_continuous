@@ -308,3 +308,36 @@ def test_antwind_integration() -> None:
     assert df["displacement"].notna().all()
     # wind applied: the stored context follows the forced context
     assert df.groupby("ctx_angle").drift_v.first().notna().all()
+
+
+def test_runner_parallel_matches_sequential() -> None:
+    """workers > 1 evaluates contexts in spawned processes: results must be identical"""
+    import functools
+    agent = make_agent()
+    ctxs = contexts.make_quadrant_split(3, step_deg=90, magnitudes=(1.0,), offset_deg=45)
+    kwargs = dict(z_sources=("train_mix", "test_wind"), n_episodes=1, seed=3, replay_loader=FakeBuffer(),
+                  heldout_quadrant=3, test_buffer_steps=32, num_inference_samples=64, probe=stub_probe)
+    factory = functools.partial(StubEnv, length=12)
+    seq = runner.evaluate(agent, factory, ctxs, {"xvel": EnvReward()}, workers=1, **kwargs)  # type: ignore
+    par = runner.evaluate(agent, factory, ctxs, {"xvel": EnvReward()}, workers=2, **kwargs)  # type: ignore
+    pd.testing.assert_frame_equal(seq, par)
+    pd.testing.assert_frame_equal(seq.attrs["diagnostics"], par.attrs["diagnostics"])
+    with pytest.raises(ValueError, match="picklable"):
+        runner.evaluate(agent, lambda: StubEnv(length=12), ctxs, {"xvel": EnvReward()}, workers=2, **kwargs)  # type: ignore
+
+
+def test_runner_context_fb_diagnostics() -> None:
+    """context-aware agents get the true wind in every network call, diagnostics included"""
+    from url_benchmark.agent import context_fb
+    cfg = context_fb.ContextFBAgentConfig(
+        obs_shape=(OBS,), action_shape=(ACT,), obs_type="state", device="cpu", num_expl_steps=1, goal_space=None,
+        hidden_dim=32, backward_hidden_dim=32, feature_dim=32, z_dim=ZD, batch_size=16, use_tb=False,
+        use_wandb=False, use_hiplog=False, update_encoder=False, ctx_in_backward=True)
+    torch.manual_seed(0)
+    agent = context_fb.ContextFBAgent(**dataclasses.asdict(cfg))
+    ctxs = contexts.make_quadrant_split(3, step_deg=180, magnitudes=(1.0,), offset_deg=45)
+    df = runner.evaluate(agent, lambda: StubEnv(length=10), ctxs, {"xvel": EnvReward()},
+                         z_sources=("train_mix", "test_wind"), seed=0, replay_loader=FakeBuffer(),
+                         heldout_quadrant=3, test_buffer_steps=32, num_inference_samples=64, probe=stub_probe,
+                         privileged_context=True)
+    assert df["return"].notna().all() and df["fb_offdiag"].notna().all() and df["fb_offdiag_train"].notna().all()

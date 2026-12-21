@@ -78,6 +78,9 @@ class Config:
     # misc
     seed: int = 1
     device: str = "cuda"
+    # CPU threads used by torch in this process (None: torch default, ie all physical cores).
+    # When several runs share a CPU server, set it to cores / concurrent runs (see controllable_agent/cpu_launcher.py)
+    num_threads: tp.Optional[int] = None
     save_video: bool = False
     use_tb: bool = False
     use_wandb: bool = False
@@ -315,6 +318,7 @@ class BaseWorkspace(tp.Generic[C]):
         logger.info(f'Running code in : {Path(__file__).parent.resolve().absolute()}')
 
         self.cfg = cfg
+        utils.set_num_threads(cfg.num_threads)
         utils.set_seed_everywhere(cfg.seed)
         if not torch.cuda.is_available():
             if cfg.device != "cpu":

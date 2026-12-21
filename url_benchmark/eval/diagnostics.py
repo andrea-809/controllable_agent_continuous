@@ -86,12 +86,16 @@ def fb_loss_eval(
     next_goal: tp.Any = None,
     z: tp.Any = None,
     step: int = 10 ** 9,
+    context: tp.Any = None,
+    next_context: tp.Any = None,
 ) -> tp.Dict[str, float]:
     """Recomputes the FB measure loss and the orthonormality loss of FBDDPGAgent.update_fb
     on a given batch, without gradients nor optimizer step (parameters are left untouched).
 
     Random calls happen in the same order as in update_fb (actor sample for the target), so with the
     same torch seed, batch and z the values equal update_fb's metrics. z defaults to the agent's prior.
+    context / next_context: wind contexts of obs / next_obs, for agents taking the context as input
+    (context_fb); next_context defaults to context (the wind is constant within an episode).
     """
     from url_benchmark import utils  # pylint: disable=import-outside-toplevel
     a = _unwrap(agent)
@@ -108,32 +112,43 @@ def fb_loss_eval(
     if z_t.ndim == 1:
         z_t = z_t.unsqueeze(0).expand(n, -1)
 
-    if cfg.boltzmann:
-        dist = a.actor(next_obs_t, z_t)
-        next_action = dist.sample()
+    ctx_t = None if context is None else _t(context, dev)
+    next_ctx_t = ctx_t if next_context is None else _t(next_context, dev)
+    if hasattr(a, "actor_dist"):  # FBDDPGAgent hooks (handle the context of context-aware variants)
+        dist = a.actor_dist(next_obs_t, z_t, step, ctx=next_ctx_t)
+        next_action = dist.sample() if cfg.boltzmann else dist.sample(clip=cfg.stddev_clip)
+        target_F1, target_F2 = a.forward_repr(next_obs_t, z_t, next_action, ctx=next_ctx_t, target=True)
+        target_B = a.backward_repr(goal_t, ctx=next_ctx_t, target=True)
     else:
-        stddev = utils.schedule(cfg.stddev_schedule, step)
-        dist = a.actor(next_obs_t, z_t, stddev)
-        next_action = dist.sample(clip=cfg.stddev_clip)
-    target_F1, target_F2 = a.forward_target_net(next_obs_t, z_t, next_action)
-    target_B = a.backward_target_net(goal_t)
+        if cfg.boltzmann:
+            dist = a.actor(next_obs_t, z_t)
+            next_action = dist.sample()
+        else:
+            stddev = utils.schedule(cfg.stddev_schedule, step)
+            dist = a.actor(next_obs_t, z_t, stddev)
+            next_action = dist.sample(clip=cfg.stddev_clip)
+        target_F1, target_F2 = a.forward_target_net(next_obs_t, z_t, next_action)
+        target_B = a.backward_target_net(goal_t)
     target_M = torch.min(torch.einsum('sd, td -> st', target_F1, target_B),
                          torch.einsum('sd, td -> st', target_F2, target_B))
-    F1, F2 = a.forward_net(obs_t, z_t, action_t)
-    B = a.backward_net(goal_t)
+    if hasattr(a, "forward_repr"):
+        F1, F2 = a.forward_repr(obs_t, z_t, action_t, ctx=ctx_t)
+        B = a.backward_repr(goal_t, ctx=next_ctx_t)
+    else:
+        F1, F2 = a.forward_net(obs_t, z_t, action_t)
+        B = a.backward_net(goal_t)
     M1 = torch.einsum('sd, td -> st', F1, B)
     M2 = torch.einsum('sd, td -> st', F2, B)
-    off_diag = ~torch.eye(*M1.size(), device=M1.device).bool()
-    fb_offdiag = 0.5 * sum((M - disc * target_M)[off_diag].pow(2).mean() for M in [M1, M2])
+    fb_offdiag = 0.5 * sum(utils.off_diagonal(M - disc * target_M).pow(2).mean() for M in [M1, M2])
     fb_diag = -sum(M.diag().mean() for M in [M1, M2])
     Cov = torch.matmul(B, B.T)
     orth_loss_diag = -2 * Cov.diag().mean()
-    orth_loss_offdiag = Cov[off_diag].pow(2).mean()
+    orth_loss_offdiag = utils.off_diagonal(Cov).pow(2).mean()
     out = dict(
         fb_offdiag=float(fb_offdiag), fb_diag=float(fb_diag), fb_measure_loss=float(fb_offdiag + fb_diag),
         orth_loss=float(orth_loss_offdiag + orth_loss_diag), orth_loss_diag=float(orth_loss_diag),
         orth_loss_offdiag=float(orth_loss_offdiag),
-        M_diag=float(M1.diag().mean()), M_offdiag=float(M1[off_diag].mean()),
+        M_diag=float(M1.diag().mean()), M_offdiag=float(utils.off_diagonal(M1).mean()),
     )
     out.update(orthonormality(B))
     return out

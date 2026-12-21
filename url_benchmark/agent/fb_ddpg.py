@@ -472,9 +472,8 @@ class FBDDPGAgent:
         B = self.backward_repr(next_goal, ctx=fbb.next_ctx)
         M1 = torch.einsum('sd, td -> st', F1, B)  # batch x batch
         M2 = torch.einsum('sd, td -> st', F2, B)  # batch x batch
-        I = torch.eye(*M1.size(), device=M1.device)
-        off_diag = ~I.bool()
-        fb_offdiag: tp.Any = 0.5 * sum((M - discount * target_M)[off_diag].pow(2).mean() for M in [M1, M2])
+        # utils.off_diagonal is bit-exact with boolean masking by ~eye, and much faster on CPU
+        fb_offdiag: tp.Any = 0.5 * sum(utils.off_diagonal(M - discount * target_M).pow(2).mean() for M in [M1, M2])
         fb_diag: tp.Any = -sum(M.diag().mean() for M in [M1, M2])
         fb_loss = fb_offdiag + fb_diag
         info.update(target_M=target_M, M1=M1, F1=F1, fb_diag=fb_diag, fb_offdiag=fb_offdiag)
@@ -496,10 +495,9 @@ class FBDDPGAgent:
 
     def ortho_loss(self, B: torch.Tensor) -> tp.Tuple[torch.Tensor, tp.Dict[str, torch.Tensor]]:
         """Orthonormality loss for the backward embedding: E[B B^T] ~ I"""
-        off_diag = ~torch.eye(B.shape[0], device=B.device).bool()
         Cov = torch.matmul(B, B.T)
         orth_loss_diag = - 2 * Cov.diag().mean()
-        orth_loss_offdiag = Cov[off_diag].pow(2).mean()
+        orth_loss_offdiag = utils.off_diagonal(Cov).pow(2).mean()
         orth_loss = orth_loss_offdiag + orth_loss_diag
         return orth_loss, dict(orth_loss_diag=orth_loss_diag, orth_loss_offdiag=orth_loss_offdiag)
 

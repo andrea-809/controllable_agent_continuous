@@ -303,6 +303,14 @@ class DmcReward(BaseReward):
         make = suite.load if (env_name, task_name) in suite.ALL_TASKS else cdmc.make
         self._env = make(env_name, task_name)
 
+    # the inner dm_control env holds local functions and cannot be pickled: rebuild it from the
+    # name (eg: to send the reward to the worker processes of url_benchmark.eval.runner)
+    def __getstate__(self) -> tp.Dict[str, tp.Any]:
+        return {"name": self.name}
+
+    def __setstate__(self, state: tp.Dict[str, tp.Any]) -> None:
+        self.__init__(state["name"])  # type: ignore  # pylint: disable=unnecessary-dunder-call
+
     def from_env(self, env: dmc.EnvWrapper) -> float:
         return float(self._env.task.get_reward(env.physics))
 

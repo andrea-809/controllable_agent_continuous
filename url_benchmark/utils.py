@@ -58,6 +58,36 @@ def set_seed_everywhere(seed: int) -> None:
 X = tp.TypeVar("X")
 
 
+def off_diagonal(x: torch.Tensor) -> torch.Tensor:
+    """Off-diagonal entries of a square matrix, as a (n - 1) x n strided view in row-major order.
+    Same elements, same order and same gradients as x[~torch.eye(n).bool()], but without
+    building a mask and gathering through nonzero (about 7x faster for n=1024 on CPU).
+    """
+    n = x.shape[0]
+    assert x.shape == (n, n), f"Expected a square matrix, got {tuple(x.shape)}"
+    return x.reshape(-1)[1:].view(n - 1, n + 1)[:, :-1]
+
+
+THREAD_ENV_VARS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+                   "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS")
+
+
+def set_num_threads(num_threads: tp.Optional[int]) -> None:
+    """Limits the intra-op CPU threads of torch (and of BLAS libraries loaded later).
+    None keeps the defaults (torch uses all physical cores).
+    """
+    if num_threads is None or num_threads <= 0:
+        return
+    import os  # pylint: disable=import-outside-toplevel
+    for name in THREAD_ENV_VARS:
+        os.environ[name] = str(num_threads)
+    torch.set_num_threads(num_threads)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:  # can only be set once, before any inter-op parallel work
+        pass
+
+
 def chain(*iterables: tp.Iterable[X]) -> tp.Iterator[X]:  # TODO remove
     for it in iterables:
         yield from it

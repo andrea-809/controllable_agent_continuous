@@ -136,6 +136,9 @@ python -m url_benchmark.eval.runner snapshot=<fold>/models/latest.pt heldout_qua
 python scripts/calibrate_wind.py --steps 500 --episodes 4
 ```
 
+On a multi-core CPU server without a GPU, use the parallel collection, the local scheduler and the
+benchmark script described in [antwind_cpu.md](antwind_cpu.md).
+
 ## 4. Results so far
 
 As agreed, only tests and the calibration were run on the Mac. No meaningful training has been done.
